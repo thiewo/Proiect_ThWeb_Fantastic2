@@ -1,4 +1,4 @@
-export async function seedData(context) {
+/*export async function seedData(context) {
   const { Event } = context.models;
 
   await context.write(async transaction => {
@@ -13,4 +13,8 @@ export async function seedData(context) {
       published: true
     }, { transaction });
   });
-}
+}*/
+
+['student1@example.test', 'student'],
+['student2@example.test', 'student'],
+['organizator@example.test', 'organizer']
