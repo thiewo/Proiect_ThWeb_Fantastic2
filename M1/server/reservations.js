@@ -1,233 +1,197 @@
 import crypto from 'node:crypto';
 import { Op } from 'sequelize';
-import { sequelize, Event, Reservation, Ticket } from './database.js';
-import { badRequest, conflict, forbidden, notFound } from './errors.js';
-import { logAuditEvent } from './audit.js';
+import { ApiError, positiveInteger } from './errors.js';
 
-const DEFAULT_HOLD_MS = Number(process.env.RESERVATION_HOLD_MS || 5 * 60 * 1000);
+export function reservationsService({ models, write }, record = async () => {}) {
+  const { Event, Reservation, Ticket } = models;
+  const defaultHoldSeconds = Number(process.env.HOLD_SECONDS || 120);
 
-async function expireStaleReservations(eventId, now, transaction) {
-  const stale = await Reservation.findAll({
-    where: {
-      eventId,
-      status: 'PENDING',
-      expiresAt: { [Op.lte]: now },
-    },
-    transaction,
-  });
-
-  for (const r of stale) {
-    const [updated] = await Reservation.update(
-      { status: 'EXPIRED' },
-      { where: { id: r.id, status: 'PENDING', expiresAt: { [Op.lte]: now } }, transaction }
-    );
-    if (updated === 1) {
-      await logAuditEvent({
-        entityType: 'RESERVATION',
-        entityId: r.id,
-        action: 'RESERVATION_EXPIRED',
-        actorId: null,
-        previousState: { status: 'PENDING' },
-        newState: { status: 'EXPIRED' },
-        reason: 'Intervalul de rezervare temporară a expirat.',
-        transaction,
-      });
-    }
-  }
-}
-
-export async function createReservation({ eventId, userId, quantity, holdMs = DEFAULT_HOLD_MS }) {
-  const qty = Number(quantity);
-  if (!Number.isInteger(qty) || qty <= 0) {
-    throw badRequest('Cantitatea trebuie să fie un număr întreg pozitiv.');
-  }
-
-  return sequelize.transaction(async (transaction) => {
-    const now = new Date();
-    const event = await Event.findByPk(eventId, { transaction });
-    if (!event) {
-      throw notFound('Evenimentul nu există.');
-    }
-    if (event.status !== 'PUBLISHED') {
-      throw conflict('Evenimentul nu acceptă rezervări în starea curentă.', 'EVENT_NOT_OPEN');
-    }
-
-    await expireStaleReservations(eventId, now, transaction);
-
-    const reservedSum =
-      (await Reservation.sum('quantity', {
-        where: {
-          eventId,
-          status: { [Op.in]: ['PENDING', 'CONFIRMED'] },
-        },
-        transaction,
-      })) || 0;
-
-    const available = event.capacity - reservedSum;
-    if (qty > available) {
-      throw conflict(
-        `Capacitate insuficientă. Locuri disponibile: ${Math.max(0, available)}.`,
-        'INSUFFICIENT_CAPACITY',
-        { available: Math.max(0, available), requested: qty }
-      );
-    }
-
-    const expiresAt = new Date(now.getTime() + holdMs);
-    const reservation = await Reservation.create(
-      {
-        eventId,
-        userId,
-        quantity: qty,
-        status: 'PENDING',
-        expiresAt,
-      },
-      { transaction }
-    );
-
-    await logAuditEvent({
-      entityType: 'RESERVATION',
-      entityId: reservation.id,
-      action: 'RESERVATION_CREATED',
-      actorId: userId,
-      previousState: null,
-      newState: {
-        status: reservation.status,
-        eventId: reservation.eventId,
-        quantity: reservation.quantity,
-        expiresAt: reservation.expiresAt.toISOString(),
-      },
+  async function expireStale(eventId, now, transaction) {
+    const stale = await Reservation.findAll({
+      where: { eventId, status: 'PENDING', expiresAt: { [Op.lte]: now } },
       transaction,
     });
 
-    return reservation;
-  });
-}
-
-export async function confirmReservation({ reservationId, actorId, isOrganizer = false }) {
-  return sequelize.transaction(async (transaction) => {
-    const now = new Date();
-    const reservation = await Reservation.findByPk(reservationId, { transaction });
-    if (!reservation) {
-      throw notFound('Rezervarea nu există.');
-    }
-    if (reservation.userId !== actorId && !isOrganizer) {
-      throw forbidden('Nu puteți confirma rezervarea altui utilizator.');
-    }
-
-    if (reservation.status !== 'PENDING') {
-      throw conflict(
-        `Rezervarea nu poate fi confirmată din starea ${reservation.status}.`,
-        'INVALID_TRANSITION'
-      );
-    }
-
-    if (new Date(reservation.expiresAt).getTime() <= now.getTime()) {
-      const [expiredCount] = await Reservation.update(
+    for (const r of stale) {
+      const [updated] = await Reservation.update(
         { status: 'EXPIRED' },
-        { where: { id: reservation.id, status: 'PENDING' }, transaction }
+        { where: { id: r.id, status: 'PENDING', expiresAt: { [Op.lte]: now } }, transaction }
       );
-      if (expiredCount === 1) {
-        await logAuditEvent({
-          entityType: 'RESERVATION',
-          entityId: reservation.id,
-          action: 'RESERVATION_EXPIRED',
-          actorId: null,
-          previousState: { status: 'PENDING' },
-          newState: { status: 'EXPIRED' },
-          reason: 'Expirată la momentul încercării de confirmare.',
-          transaction,
+      if (updated === 1) {
+        await Event.decrement('allocated', { by: r.quantity, where: { id: eventId }, transaction });
+        await record(transaction, null, 'RESERVATION_EXPIRED', {
+          objectType: 'Reservation',
+          objectId: r.id,
+          details: { eventId, quantity: r.quantity },
         });
       }
-      throw conflict('Rezervarea a expirat și nu mai poate fi confirmată.', 'RESERVATION_EXPIRED');
     }
+  }
 
-    const [updatedCount] = await Reservation.update(
-      { status: 'CONFIRMED' },
-      {
-        where: {
-          id: reservation.id,
-          status: 'PENDING',
-          expiresAt: { [Op.gt]: now },
-        },
-        transaction,
+  async function create({ eventId, quantity }, actor, holdSeconds = defaultHoldSeconds) {
+    const validEventId = positiveInteger(eventId, 'ID eveniment');
+    const qty = positiveInteger(quantity, 'Cantitatea');
+
+    return write(async (transaction) => {
+      const now = new Date();
+      const event = await Event.findByPk(validEventId, { transaction });
+      if (!event) {
+        throw new ApiError(404, 'NOT_FOUND', 'Evenimentul nu există.');
       }
-    );
+      if (!event.published) {
+        throw new ApiError(409, 'EVENT_NOT_PUBLISHED', 'Evenimentul nu este publicat.');
+      }
 
-    if (updatedCount !== 1) {
-      throw conflict('Starea rezervării s-a modificat concurent. Reîncercați.', 'CONCURRENT_MODIFICATION');
-    }
+      await expireStale(validEventId, now, transaction);
+      await event.reload({ transaction });
 
-    const ticketCode = `TKT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    const ticket = await Ticket.create(
-      {
-        code: ticketCode,
-        eventId: reservation.eventId,
-        reservationId: reservation.id,
-        userId: reservation.userId,
-        quantity: reservation.quantity,
-        status: 'VALID',
-      },
-      { transaction }
-    );
+      const available = event.capacity - event.allocated;
+      if (qty > available) {
+        throw new ApiError(
+          409,
+          'INSUFFICIENT_CAPACITY',
+          `Capacitate insuficientă. Locuri disponibile: ${Math.max(0, available)}.`,
+          { available: Math.max(0, available), requested: qty }
+        );
+      }
 
-    await logAuditEvent({
-      entityType: 'RESERVATION',
-      entityId: reservation.id,
-      action: 'RESERVATION_CONFIRMED',
-      actorId,
-      previousState: { status: 'PENDING' },
-      newState: { status: 'CONFIRMED', ticketId: ticket.id },
-      transaction,
-    });
-
-    await logAuditEvent({
-      entityType: 'TICKET',
-      entityId: ticket.id,
-      action: 'TICKET_ISSUED',
-      actorId,
-      previousState: null,
-      newState: { status: 'VALID', code: ticket.code, quantity: ticket.quantity },
-      transaction,
-    });
-
-    return { reservation: { ...reservation.toJSON(), status: 'CONFIRMED' }, ticket };
-  });
-}
-
-export async function cancelReservation({ reservationId, actorId, isOrganizer = false }) {
-  return sequelize.transaction(async (transaction) => {
-    const reservation = await Reservation.findByPk(reservationId, { transaction });
-    if (!reservation) {
-      throw notFound('Rezervarea nu există.');
-    }
-    if (reservation.userId !== actorId && !isOrganizer) {
-      throw forbidden('Nu puteți anula rezervarea altui utilizator.');
-    }
-    if (reservation.status !== 'PENDING') {
-      throw conflict(
-        `Doar rezervările PENDING pot fi anulate (stare curentă: ${reservation.status}).`,
-        'INVALID_TRANSITION'
+      const expiresAt = new Date(now.getTime() + holdSeconds * 1000);
+      const reservation = await Reservation.create(
+        {
+          eventId: validEventId,
+          userId: actor.id,
+          quantity: qty,
+          status: 'PENDING',
+          expiresAt,
+        },
+        { transaction }
       );
-    }
 
-    const [updatedCount] = await Reservation.update(
-      { status: 'CANCELLED' },
-      { where: { id: reservation.id, status: 'PENDING' }, transaction }
-    );
-    if (updatedCount !== 1) {
-      throw conflict('Rezervarea a fost deja modificată.', 'CONCURRENT_MODIFICATION');
-    }
+      await event.increment('allocated', { by: qty, transaction });
 
-    await logAuditEvent({
-      entityType: 'RESERVATION',
-      entityId: reservation.id,
-      action: 'RESERVATION_CANCELLED',
-      actorId,
-      previousState: { status: 'PENDING' },
-      newState: { status: 'CANCELLED' },
-      transaction,
+      await record(transaction, actor, 'RESERVATION_CREATED', {
+        objectType: 'Reservation',
+        objectId: reservation.id,
+        details: { eventId: validEventId, quantity: qty, expiresAt: expiresAt.toISOString() },
+      });
+
+      return reservation;
     });
+  }
 
-    return { ...reservation.toJSON(), status: 'CANCELLED' };
-  });
+  async function confirm(reservationId, actor) {
+    const id = positiveInteger(reservationId, 'ID rezervare');
+
+    return write(async (transaction) => {
+      const now = new Date();
+      const reservation = await Reservation.findByPk(id, { transaction });
+      if (!reservation) {
+        throw new ApiError(404, 'NOT_FOUND', 'Rezervarea nu există.');
+      }
+      if (reservation.userId !== actor.id && actor.role !== 'organizer') {
+        throw new ApiError(403, 'FORBIDDEN', 'Nu puteți confirma rezervarea altui utilizator.');
+      }
+      if (reservation.status !== 'PENDING') {
+        throw new ApiError(
+          409,
+          'INVALID_TRANSITION',
+          `Rezervarea nu poate fi confirmată din starea ${reservation.status}.`
+        );
+      }
+
+      if (new Date(reservation.expiresAt).getTime() <= now.getTime()) {
+        const [expired] = await Reservation.update(
+          { status: 'EXPIRED' },
+          { where: { id, status: 'PENDING' }, transaction }
+        );
+        if (expired === 1) {
+          await Event.decrement('allocated', {
+            by: reservation.quantity,
+            where: { id: reservation.eventId },
+            transaction,
+          });
+          await record(transaction, null, 'RESERVATION_EXPIRED', {
+            objectType: 'Reservation',
+            objectId: id,
+            details: { reason: 'EXPIRED_ON_CONFIRM' },
+          });
+        }
+        throw new ApiError(409, 'RESERVATION_EXPIRED', 'Rezervarea a expirat.');
+      }
+
+      const [updated] = await Reservation.update(
+        { status: 'CONFIRMED' },
+        { where: { id, status: 'PENDING', expiresAt: { [Op.gt]: now } }, transaction }
+      );
+      if (updated !== 1) {
+        throw new ApiError(409, 'CONCURRENT_MODIFICATION', 'Starea rezervării s-a schimbat concurent.');
+      }
+
+      const ticket = await Ticket.create(
+        {
+          code: `TKT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+          eventId: reservation.eventId,
+          reservationId: reservation.id,
+          userId: reservation.userId,
+          quantity: reservation.quantity,
+          status: 'VALID',
+        },
+        { transaction }
+      );
+
+      await record(transaction, actor, 'RESERVATION_CONFIRMED', {
+        objectType: 'Reservation',
+        objectId: reservation.id,
+        details: { ticketId: ticket.id },
+      });
+
+      await record(transaction, actor, 'TICKET_ISSUED', {
+        objectType: 'Ticket',
+        objectId: ticket.id,
+        details: { code: ticket.code, quantity: ticket.quantity },
+      });
+
+      return { reservation: { ...reservation.toJSON(), status: 'CONFIRMED' }, ticket };
+    });
+  }
+
+  async function cancel(reservationId, actor) {
+    const id = positiveInteger(reservationId, 'ID rezervare');
+
+    return write(async (transaction) => {
+      const reservation = await Reservation.findByPk(id, { transaction });
+      if (!reservation) {
+        throw new ApiError(404, 'NOT_FOUND', 'Rezervarea nu există.');
+      }
+      if (reservation.userId !== actor.id && actor.role !== 'organizer') {
+        throw new ApiError(403, 'FORBIDDEN', 'Nu puteți anula rezervarea altui utilizator.');
+      }
+      if (reservation.status !== 'PENDING') {
+        throw new ApiError(409, 'INVALID_TRANSITION', 'Doar rezervările PENDING pot fi anulate.');
+      }
+
+      const [updated] = await Reservation.update(
+        { status: 'CANCELLED' },
+        { where: { id, status: 'PENDING' }, transaction }
+      );
+      if (updated !== 1) {
+        throw new ApiError(409, 'CONCURRENT_MODIFICATION', 'Rezervarea a fost deja modificată.');
+      }
+
+      await Event.decrement('allocated', {
+        by: reservation.quantity,
+        where: { id: reservation.eventId },
+        transaction,
+      });
+
+      await record(transaction, actor, 'RESERVATION_CANCELLED', {
+        objectType: 'Reservation',
+        objectId: id,
+      });
+
+      return { ...reservation.toJSON(), status: 'CANCELLED' };
+    });
+  }
+
+  return { create, confirm, cancel };
 }

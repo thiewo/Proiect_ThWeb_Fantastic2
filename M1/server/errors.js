@@ -1,35 +1,24 @@
-export class AppError extends Error {
-  constructor(message, statusCode = 500, code = 'INTERNAL_ERROR', details = null) {
+export class ApiError extends Error {
+  constructor(status, code, message, details = null) {
     super(message);
-    this.statusCode = statusCode;
+    this.status = status;
+    this.statusCode = status;
     this.code = code;
     this.details = details;
   }
 }
 
-export function badRequest(message, details = null) {
-  return new AppError(message, 400, 'BAD_REQUEST', details);
-}
-
-export function unauthorized(message = 'Autentificare necesară.') {
-  return new AppError(message, 401, 'UNAUTHORIZED');
-}
-
-export function forbidden(message = 'Nu aveți permisiunea pentru această operație.') {
-  return new AppError(message, 403, 'FORBIDDEN');
-}
-
-export function notFound(message = 'Resursa nu a fost găsită.') {
-  return new AppError(message, 404, 'NOT_FOUND');
-}
-
-export function conflict(message, code = 'CONFLICT', details = null) {
-  return new AppError(message, 409, code, details);
+export function positiveInteger(value, label = 'ID') {
+  const num = Number(value);
+  if (!Number.isInteger(num) || num <= 0) {
+    throw new ApiError(400, 'INVALID_INPUT', `${label} trebuie să fie un număr întreg pozitiv.`);
+  }
+  return num;
 }
 
 export function errorHandler(err, _req, res, _next) {
-  if (err instanceof AppError) {
-    return res.status(err.statusCode).json({
+  if (err instanceof ApiError) {
+    return res.status(err.status).json({
       error: {
         code: err.code,
         message: err.message,
@@ -42,7 +31,7 @@ export function errorHandler(err, _req, res, _next) {
     return res.status(409).json({
       error: {
         code: 'UNIQUE_CONSTRAINT',
-        message: 'Înregistrarea încalcă o constrângere de unicitate (posibil bilet sau rezervare duplicată).',
+        message: 'Înregistrarea încalcă o constrângere de unicitate.',
       },
     });
   }
