@@ -10,7 +10,7 @@ export function verifyPassword(password, stored) {
   if (typeof password !== 'string' || typeof stored !== 'string') return false;
 
   const [salt, hash] = stored.split(':');
-  if (!salt || !hash) return false;
+  if (!salt || !/^[0-9a-fA-F]{128}$/.test(hash)) return false;
 
   const actual = scryptSync(password, salt, 64);
   const expected = Buffer.from(hash, 'hex');
@@ -25,4 +25,5 @@ export function tokenHash(token) {
 export function publicUser(user) {
   return { id: user.id, email: user.email, role: user.role };
 }
+
 

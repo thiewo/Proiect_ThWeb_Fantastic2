@@ -1,5 +1,6 @@
 import express from 'express';
 import { createDatabase } from './database.js';
+import { errorHandler } from './errors.js';
 
 export async function createApplication() {
   const databaseContext = await createDatabase();
@@ -10,6 +11,7 @@ export async function createApplication() {
   app.get('/api/health', (req, res) => {
     res.json({ ok: true });
   });
+  app.use(errorHandler);
 
   return app;
 }
