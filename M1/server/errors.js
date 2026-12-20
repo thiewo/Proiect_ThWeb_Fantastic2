@@ -1,28 +1,66 @@
-export class ApiError extends Error {
-  constructor(status, code, message) {
+export class AppError extends Error {
+  constructor(message, statusCode = 500, code = 'INTERNAL_ERROR', details = null) {
     super(message);
-    this.status = status;
+    this.statusCode = statusCode;
     this.code = code;
+    this.details = details;
   }
 }
 
-
-export function positiveInteger(value, label = 'ID') {
-  const number = typeof value === 'number' ? value : Number(value);
-  if (!Number.isSafeInteger(number) || number < 1) {
-    throw new ApiError(400, 'INVALID_INPUT', `${label} trebuie să fie un număr întreg pozitiv.`);
-  }
-  return number;
+export function badRequest(message, details = null) {
+  return new AppError(message, 400, 'BAD_REQUEST', details);
 }
 
+export function unauthorized(message = 'Autentificare necesară.') {
+  return new AppError(message, 401, 'UNAUTHORIZED');
+}
 
-export function errorHandler(error, req, res, next) {
-  const malformed = error.type === 'entity.parse.failed';
-  const known = error instanceof ApiError;
-  const status = malformed ? 400 : known ? error.status : error.status === 413 ? 413 : 500;
-  res.status(status).json({ error: {
-    code: malformed ? 'INVALID_JSON' : known ? error.code : status === 413 ? 'BODY_TOO_LARGE' : 'INTERNAL_ERROR',
-    message: malformed ? 'Corpul cererii nu este JSON valid.' :
-      known ? error.message : 'Operația nu a putut fi efectuată.'
-  } });
+export function forbidden(message = 'Nu aveți permisiunea pentru această operație.') {
+  return new AppError(message, 403, 'FORBIDDEN');
+}
+
+export function notFound(message = 'Resursa nu a fost găsită.') {
+  return new AppError(message, 404, 'NOT_FOUND');
+}
+
+export function conflict(message, code = 'CONFLICT', details = null) {
+  return new AppError(message, 409, code, details);
+}
+
+export function errorHandler(err, _req, res, _next) {
+  if (err instanceof AppError) {
+    return res.status(err.statusCode).json({
+      error: {
+        code: err.code,
+        message: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      },
+    });
+  }
+
+  if (err?.name === 'SequelizeUniqueConstraintError') {
+    return res.status(409).json({
+      error: {
+        code: 'UNIQUE_CONSTRAINT',
+        message: 'Înregistrarea încalcă o constrângere de unicitate (posibil bilet sau rezervare duplicată).',
+      },
+    });
+  }
+
+  if (err?.name === 'SequelizeValidationError') {
+    return res.status(400).json({
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: err.errors.map((e) => e.message).join('; '),
+      },
+    });
+  }
+
+  console.error('Unhandled error:', err);
+  return res.status(500).json({
+    error: {
+      code: 'INTERNAL_ERROR',
+      message: 'A apărut o eroare internă pe server.',
+    },
+  });
 }
